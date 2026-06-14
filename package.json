@@ -1,0 +1,54 @@
+{
+  "name": "clawser",
+  "version": "0.1.0",
+  "description": "A scriptable browser built for agents.",
+  "type": "module",
+  "packageManager": "pnpm@10.18.3",
+  "author": "Daniel Ochoa",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dochoaj/clawser.git"
+  },
+  "bugs": {
+    "url": "https://github.com/dochoaj/clawser/issues"
+  },
+  "homepage": "https://github.com/dochoaj/clawser#readme",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "clawser": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "prepublishOnly": "pnpm build && pnpm test",
+    "clawser": "node dist/cli.js",
+    "dev": "tsx src/cli.ts"
+  },
+  "keywords": [
+    "browser",
+    "agents",
+    "cli",
+    "playwright",
+    "automation"
+  ],
+  "dependencies": {
+    "commander": "^12.1.0",
+    "playwright": "^1.52.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.18",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.3"
+  }
+}
