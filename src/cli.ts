@@ -3,8 +3,9 @@ import { createInterface } from 'node:readline/promises';
 import { Command } from 'commander';
 import { PlaywrightBrowserDriver, type BrowserDriverOptions } from './browser.js';
 import { parseJsonLine, serializeResponse } from './jsonl.js';
-import { defaultProfileDir, resolveProfilePath } from './profiles.js';
+import { defaultProfileDir, prepareProfilePath } from './profiles.js';
 import { TtySecretProvider } from './secrets.js';
+import { defaultSecureProfileDir, EncryptedStateStore, resolveSecureProfilePath } from './secure-state.js';
 import { AgentSession } from './session.js';
 
 const program = new Command();
@@ -13,10 +14,28 @@ program
   .name('clawser')
   .description('A scriptable browser built for agents.')
   .option('--headed', 'run Chromium with a visible window', false)
-  .option('--profile <name-or-path>', 'persist browser state in a named profile or absolute path')
+  .option('--profile <name-or-path>', 'persist a full Chromium profile; best compatibility, plaintext browser profile on disk')
   .option('--profile-dir <path>', 'base directory for named profiles', defaultProfileDir())
+  .option('--secure-profile <name>', 'persist cookies and localStorage encrypted at rest; recommended for agent sessions')
+  .option('--secure-profile-dir <path>', 'base directory for encrypted state files', defaultSecureProfileDir())
+  .option('--profile-key-env <name>', 'environment variable containing the secure profile passphrase', 'CLAWSER_PROFILE_KEY')
   .option('--allow-domain <domain>', 'restrict navigation to a domain; repeatable', collect, [])
-  .option('--read-only', 'block typing and risky submit/payment actions', false);
+  .option('--read-only', 'block typing, cookie clearing, and risky submit/payment actions', false)
+  .option('--block-sensitive-output', 'block cookies and storageState commands; recommended for untrusted agent loops', false)
+  .option('--disable-eval', 'block the eval command; recommended for untrusted agent loops', false)
+  .showHelpAfterError()
+  .addHelpText(
+    'after',
+    `
+Agent examples:
+  $ CLAWSER_PROFILE_KEY='long random passphrase' clawser --secure-profile work --allow-domain example.com --block-sensitive-output --disable-eval serve
+  $ clawser --profile login-bootstrap --headed open https://example.com
+
+Profile guidance:
+  --secure-profile encrypts cookies/localStorage at rest and is the safer default for agents.
+  --profile keeps a full Chromium user data directory for sites that require IndexedDB or browser-profile features.
+`
+  );
 
 program
   .command('open')
@@ -156,23 +175,45 @@ program
   .command('serve')
   .description('read JSON-lines commands from stdin and write JSON-lines responses to stdout')
   .action(async () => {
-    const browser = new PlaywrightBrowserDriver(driverOptions());
+    const browser = new PlaywrightBrowserDriver(await driverOptions());
     const session = new AgentSession(browser, new TtySecretProvider());
     const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+    const cleanup = once(async () => {
+      input.close();
+      await browser.close();
+    });
 
-    for await (const line of input) {
-      if (!line.trim()) continue;
-      const response = await session.handle(parseJsonLine(line));
-      process.stdout.write(serializeResponse(response));
+    const onSignal = (signal: NodeJS.Signals) => {
+      cleanup()
+        .catch((error) => {
+          process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+          process.exitCode = 1;
+        })
+        .finally(() => {
+          process.kill(process.pid, signal);
+        });
+    };
+
+    process.once('SIGINT', onSignal);
+    process.once('SIGTERM', onSignal);
+
+    try {
+      for await (const line of input) {
+        if (!line.trim()) continue;
+        const response = await session.handle(parseJsonLine(line));
+        process.stdout.write(serializeResponse(response));
+      }
+    } finally {
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
+      await cleanup();
     }
-
-    await browser.close();
   });
 
 await program.parseAsync();
 
 async function runOne(action: (session: AgentSession) => Promise<unknown>): Promise<void> {
-  const browser = new PlaywrightBrowserDriver(driverOptions());
+  const browser = new PlaywrightBrowserDriver(await driverOptions());
   const session = new AgentSession(browser, new TtySecretProvider());
 
   try {
@@ -183,24 +224,56 @@ async function runOne(action: (session: AgentSession) => Promise<unknown>): Prom
   }
 }
 
-function driverOptions(): BrowserDriverOptions {
+async function driverOptions(): Promise<BrowserDriverOptions> {
   const options = program.opts<{
     headed: boolean;
     profile?: string;
     profileDir: string;
+    secureProfile?: string;
+    secureProfileDir: string;
+    profileKeyEnv: string;
     allowDomain: string[];
     readOnly: boolean;
+    blockSensitiveOutput: boolean;
+    disableEval: boolean;
   }>();
+
+  if (options.profile && options.secureProfile) {
+    throw new Error('Use either --profile or --secure-profile, not both');
+  }
+
+  const secureStateStore = options.secureProfile
+    ? new EncryptedStateStore(resolveSecureProfilePath(options.secureProfile, options.secureProfileDir), requiredEnv(options.profileKeyEnv))
+    : undefined;
 
   return {
     headless: !options.headed,
-    profilePath: options.profile ? resolveProfilePath(options.profile, options.profileDir) : undefined,
+    profilePath: options.profile ? await prepareProfilePath(options.profile, options.profileDir) : undefined,
+    secureStateStore,
     allowDomains: options.allowDomain,
-    readOnly: options.readOnly
+    readOnly: options.readOnly,
+    blockSensitiveOutput: options.blockSensitiveOutput,
+    disableEval: options.disableEval
   };
 }
 
 function collect(value: string, previous: string[]): string[] {
   previous.push(value);
   return previous;
+}
+
+function requiredEnv(name: string): string {
+  const value = process.env[name];
+  if (!value) {
+    throw new Error(`Missing secure profile passphrase environment variable: ${name}`);
+  }
+  return value;
+}
+
+function once<T>(action: () => Promise<T>): () => Promise<T> {
+  let promise: Promise<T> | undefined;
+  return () => {
+    promise ??= action();
+    return promise;
+  };
 }

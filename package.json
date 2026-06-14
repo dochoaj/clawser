@@ -1,6 +1,6 @@
 {
   "name": "clawser",
-  "version": "0.1.0",
+  "version": "0.1.0-beta.0",
   "description": "A scriptable browser built for agents.",
   "type": "module",
   "packageManager": "pnpm@10.18.3",
