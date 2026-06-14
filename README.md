@@ -28,7 +28,8 @@ Agents do not usually want a full browser framework exposed directly. They need:
 
 - **Agent mode over JSONL**: send one JSON command per line, receive one JSON response per line.
 - **Human CLI**: open pages, inspect snapshots, click, type, scroll, evaluate code, and capture screenshots.
-- **Persistent profiles**: keep cookies, localStorage, IndexedDB, and authenticated sessions across runs.
+- **Persistent profiles**: keep authenticated sessions across runs.
+- **Encrypted secure profiles**: persist cookies and localStorage encrypted at rest for agent sessions.
 - **Actionable snapshots**: visible links, buttons, inputs, selects, labels, role elements, and editable regions get ids like `e1`, `e2`, `e3`.
 - **Flexible targets**: act on snapshot ids, explicit CSS selectors, or Playwright selectors.
 - **Domain allowlists**: restrict navigation to trusted domains with `--allow-domain`.
@@ -127,10 +128,11 @@ pnpm dev --help
 
 ## Quick Start: Agent Mode
 
-Start `clawser` as a JSON-lines process:
+For agents, prefer `--secure-profile` unless the target site specifically needs a full Chromium profile:
 
 ```bash
-pnpm clawser serve
+export CLAWSER_PROFILE_KEY="$(openssl rand -base64 32)"
+clawser --secure-profile work --allow-domain example.com --block-sensitive-output --disable-eval serve
 ```
 
 Then write one command per line to `stdin`:
@@ -157,9 +159,82 @@ Errors are structured and keep the original request id:
 
 This makes `clawser serve` easy to drive from agents, subprocess managers, shells, or any language that can read and write line-oriented JSON.
 
+## Agent Operating Model
+
+The safest default for an agent is:
+
+```bash
+CLAWSER_PROFILE_KEY="long random passphrase from your secret manager" \
+  clawser \
+  --secure-profile work \
+  --allow-domain example.com \
+  --block-sensitive-output \
+  --disable-eval \
+  serve
+```
+
+Use this pattern when the agent needs to:
+
+- keep a login across runs
+- act on visible UI using `snapshot` ids
+- avoid storing raw browser session files directly on disk
+- prevent the agent loop from exporting cookies or storage state
+- keep arbitrary page JavaScript evaluation disabled
+- stay inside a known site or product boundary
+
+After each navigation or page reload, the agent should call `snapshot` again and use the new element ids. Snapshot ids are session-local handles, not durable selectors.
+
+For high-risk accounts, add `--read-only` after login:
+
+```bash
+CLAWSER_PROFILE_KEY="long random passphrase from your secret manager" \
+  clawser \
+  --secure-profile bank \
+  --allow-domain bank.example \
+  --read-only \
+  --block-sensitive-output \
+  --disable-eval \
+  serve
+```
+
+`--read-only` still allows inspection, screenshots, navigation, and snapshots, but blocks typing and common risky button clicks. `--block-sensitive-output` additionally blocks `cookies` and `storageState`.
+
 ## Persistent Sessions
 
-Use `--profile` to keep browser state between runs:
+`clawser` has two persistence modes.
+
+### Secure Profiles
+
+Use `--secure-profile` for agent sessions by default:
+
+```bash
+CLAWSER_PROFILE_KEY="long random passphrase from your secret manager" \
+  clawser --secure-profile work --allow-domain example.com --block-sensitive-output --disable-eval serve
+```
+
+Secure profiles store Playwright storage state encrypted at rest:
+
+- cookies
+- localStorage
+
+Encrypted state files are stored under:
+
+```text
+~/.clawser/secure-profiles
+```
+
+The secure profile directory is created with owner-only permissions (`0700`), and encrypted state files are written with owner-only file permissions (`0600`). The passphrase is never stored by `clawser`; provide it through `CLAWSER_PROFILE_KEY` or a custom env var:
+
+```bash
+MY_AGENT_PROFILE_KEY="long random passphrase" \
+  clawser --secure-profile work --profile-key-env MY_AGENT_PROFILE_KEY serve
+```
+
+This mode materially reduces the risk of someone copying session data from disk. It does not protect against an attacker who controls the machine while the browser is running.
+
+### Full Chromium Profiles
+
+Use `--profile` when a site requires full browser profile behavior, such as IndexedDB-heavy auth flows or browser-managed state that is not captured by Playwright storage state:
 
 ```bash
 pnpm clawser --profile work open https://example.com
@@ -186,7 +261,7 @@ Persistent profiles keep browser state such as:
 - login sessions
 - other Chromium profile data managed by Playwright
 
-This is the core workflow for agents that need to log in once, then return later without repeating the login flow.
+Named full profile directories are created with owner-only permissions (`0700`), but Chromium profile contents are still browser-readable files on disk. Prefer `--secure-profile` when cookies/localStorage persistence is enough.
 
 ## Safety Boundaries
 
@@ -195,7 +270,7 @@ This is the core workflow for agents that need to log in once, then return later
 Use `--allow-domain` to prevent navigation outside trusted domains:
 
 ```bash
-pnpm clawser --profile work --allow-domain example.com serve
+clawser --secure-profile work --allow-domain example.com serve
 ```
 
 The allowlist permits the exact hostname and its subdomains. Repeat the option for multiple domains:
@@ -209,16 +284,42 @@ pnpm clawser --allow-domain example.com --allow-domain auth.example.com serve
 Use `--read-only` when an agent should inspect a signed-in account without modifying it:
 
 ```bash
-pnpm clawser --profile bank --allow-domain bank.example --read-only serve
+clawser --secure-profile bank --allow-domain bank.example --read-only serve
 ```
 
 Read-only mode blocks:
 
 - typing into fields
 - typing secrets
+- clearing cookies
 - clicks on buttons that look like common submit, payment, save, transfer, confirm, or delete actions
 
 It is a practical guardrail, not a complete security sandbox. Use it together with domain allowlists and least-privilege profiles.
+
+### Block Sensitive Output
+
+Use `--block-sensitive-output` when the agent should navigate with a session but should not be able to export raw session material:
+
+```bash
+clawser --secure-profile work --allow-domain example.com --block-sensitive-output serve
+```
+
+This blocks:
+
+- `cookies`
+- `storageState`
+
+It does not block normal page interaction, snapshots, screenshots, or navigation.
+
+### Disable Eval
+
+Use `--disable-eval` when the agent does not need arbitrary JavaScript execution:
+
+```bash
+clawser --secure-profile work --allow-domain example.com --disable-eval serve
+```
+
+This blocks the JSONL `eval` command. Keep `eval` enabled only for trusted debugging or controlled integrations, because page evaluation can read page-accessible cookies, localStorage, DOM content, and application state.
 
 ### Secrets
 
@@ -300,18 +401,23 @@ Sensitive input values are redacted in snapshots when the field name, placeholde
 | `cookies` | `{ "cmd": "cookies" }` | Browser context cookies |
 | `storageState` | `{ "cmd": "storageState" }` | Playwright storage state |
 | `clearCookies` | `{ "cmd": "clearCookies" }` | `ok: true` |
-| `profileInfo` | `{ "cmd": "profileInfo" }` | Profile, allowlist, and read-only settings |
+| `profileInfo` | `{ "cmd": "profileInfo" }` | Persistence mode, security controls, allowlist, and read-only settings |
 
 ## CLI Reference
 
 Global options:
 
 ```bash
---headed                  run Chromium with a visible window
---profile <name-or-path>  persist browser state in a named profile or absolute path
---profile-dir <path>      base directory for named profiles
---allow-domain <domain>   restrict navigation to a domain; repeatable
---read-only               block typing and risky submit/payment actions
+--headed                    run Chromium with a visible window
+--profile <name-or-path>    persist a full Chromium profile; best compatibility, plaintext browser profile on disk
+--profile-dir <path>        base directory for named profiles
+--secure-profile <name>     persist cookies and localStorage encrypted at rest; recommended for agent sessions
+--secure-profile-dir <path> base directory for encrypted state files
+--profile-key-env <name>    environment variable containing the secure profile passphrase
+--allow-domain <domain>     restrict navigation to a domain; repeatable
+--read-only                 block typing, cookie clearing, and risky submit/payment actions
+--block-sensitive-output    block cookies and storageState commands; recommended for untrusted agent loops
+--disable-eval              block the eval command; recommended for untrusted agent loops
 ```
 
 Commands:
@@ -388,6 +494,7 @@ src/snapshot.ts  Snapshot normalization and element data
 src/targets.ts   Target classification
 src/jsonl.ts     JSONL parsing and response serialization
 src/profiles.ts  Profile path handling
+src/secure-state.ts Encrypted storage-state persistence
 src/secrets.ts   TTY secret prompting
 test/            Vitest coverage for protocol and helpers
 ```
@@ -396,8 +503,11 @@ test/            Vitest coverage for protocol and helpers
 
 - `clawser` uses Chromium through Playwright.
 - `eval` runs JavaScript in the page context. Treat it as a powerful debugging and integration tool.
-- Persistent profiles can contain sensitive authenticated state. Store them carefully.
-- Domain allowlists and read-only mode reduce risk, but they are not a substitute for account-level permissions or human review for high-impact actions.
+- Secure profiles encrypt cookies/localStorage at rest, but cannot protect a session from an attacker with live control of the machine while the browser is running.
+- `--block-sensitive-output` reduces exfiltration risk from the JSONL command surface, but it does not stop a malicious browser page from displaying sensitive data that an agent can read.
+- `--disable-eval` should be part of the default command line for untrusted agents.
+- Full Chromium profiles can contain sensitive authenticated state. Store them carefully.
+- Domain allowlists, secure profiles, and read-only mode reduce risk, but they are not a substitute for account-level permissions or human review for high-impact actions.
 
 ## License
 

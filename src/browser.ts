@@ -29,15 +29,31 @@ export interface BrowserDriver {
   cookies(): Promise<Cookie[]>;
   storageState(): Promise<BrowserStorageState>;
   clearCookies(): Promise<void>;
-  profileInfo(): Promise<{ persistent: boolean; profilePath: string | null; allowDomains: string[]; readOnly: boolean }>;
+  profileInfo(): Promise<{
+    persistent: boolean;
+    secure: boolean;
+    profilePath: string | null;
+    allowDomains: string[];
+    readOnly: boolean;
+    blockSensitiveOutput: boolean;
+    disableEval: boolean;
+  }>;
   close(): Promise<void>;
 }
 
 export type BrowserDriverOptions = {
   headless?: boolean;
   profilePath?: string;
+  secureStateStore?: BrowserStateStore;
   allowDomains?: string[];
   readOnly?: boolean;
+  blockSensitiveOutput?: boolean;
+  disableEval?: boolean;
+};
+
+export type BrowserStateStore = {
+  load(): Promise<BrowserStorageState | undefined>;
+  save(state: BrowserStorageState): Promise<void>;
 };
 
 export class PlaywrightBrowserDriver implements BrowserDriver {
@@ -227,6 +243,9 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
   }
 
   async evaluate(code: string): Promise<unknown> {
+    if (this.options.disableEval) {
+      throw new Error('Blocked by eval policy: page evaluation is disabled');
+    }
     const page = await this.ensurePage();
     return page.evaluate((source) => {
       return eval(source);
@@ -240,36 +259,73 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
   }
 
   async cookies(): Promise<Cookie[]> {
+    if (this.options.blockSensitiveOutput) {
+      throw new Error('Blocked by sensitive output policy: cookies export is disabled');
+    }
     const context = await this.ensureContext();
     return context.cookies();
   }
 
   async storageState(): Promise<BrowserStorageState> {
+    if (this.options.blockSensitiveOutput) {
+      throw new Error('Blocked by sensitive output policy: storage state export is disabled');
+    }
     const context = await this.ensureContext();
     return context.storageState();
   }
 
   async clearCookies(): Promise<void> {
+    if (this.options.readOnly) {
+      throw new Error('Blocked by read-only mode: clearing cookies is disabled');
+    }
     const context = await this.ensureContext();
     await context.clearCookies();
   }
 
-  async profileInfo(): Promise<{ persistent: boolean; profilePath: string | null; allowDomains: string[]; readOnly: boolean }> {
+  async profileInfo(): Promise<{
+    persistent: boolean;
+    secure: boolean;
+    profilePath: string | null;
+    allowDomains: string[];
+    readOnly: boolean;
+    blockSensitiveOutput: boolean;
+    disableEval: boolean;
+  }> {
     return {
-      persistent: Boolean(this.options.profilePath),
+      persistent: Boolean(this.options.profilePath || this.options.secureStateStore),
+      secure: Boolean(this.options.secureStateStore),
       profilePath: this.options.profilePath ?? null,
       allowDomains: this.options.allowDomains ?? [],
-      readOnly: this.options.readOnly ?? false
+      readOnly: this.options.readOnly ?? false,
+      blockSensitiveOutput: this.options.blockSensitiveOutput ?? false,
+      disableEval: this.options.disableEval ?? false
     };
   }
 
   async close(): Promise<void> {
-    await this.context?.close();
-    await this.browser?.close();
-    this.browser = null;
-    this.context = null;
-    this.page = null;
-    this.elements.clear();
+    let closeError: unknown;
+
+    try {
+      if (this.context && this.options.secureStateStore) {
+        await this.options.secureStateStore.save(await this.context.storageState());
+      }
+    } catch (error) {
+      closeError = error;
+    } finally {
+      try {
+        await this.context?.close();
+      } finally {
+        await this.browser?.close();
+        this.browser = null;
+        this.context = null;
+        this.page = null;
+        this.elements.clear();
+      }
+    }
+
+    if (closeError) {
+      throw closeError;
+    }
   }
 
   private async ensurePage(): Promise<Page> {
@@ -288,7 +344,8 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
     }
 
     if (this.options.profilePath) {
-      await fs.mkdir(this.options.profilePath, { recursive: true });
+      await fs.mkdir(this.options.profilePath, { recursive: true, mode: 0o700 });
+      await fs.chmod(this.options.profilePath, 0o700);
       this.context = await chromium.launchPersistentContext(this.options.profilePath, {
         headless: this.options.headless ?? true
       });
@@ -296,7 +353,8 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
     }
 
     this.browser = await chromium.launch({ headless: this.options.headless ?? true });
-    this.context = await this.browser.newContext();
+    const storageState = await this.options.secureStateStore?.load();
+    this.context = await this.browser.newContext(storageState ? { storageState } : undefined);
     return this.context;
   }
 
